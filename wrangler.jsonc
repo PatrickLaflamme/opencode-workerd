@@ -1,0 +1,259 @@
+// opencode-workerd: three Workers from one source tree (see the deployment notes).
+//   top level  = primary  opencode-workerd         opencode.example.com          (nightly dream cron)
+//   env.test   = test     opencode-workerd-test    opencode-test.example.com     (primary deploys here and smoke-tests it)
+//   env.backup = backup   opencode-workerd-backup  opencode-backup.example.com   (deployed only by Cloudflare Manager; its
+//                every-minute cron watches primary's deployments and rolls primary back if a new version is unhealthy)
+// Each environment has its own Durable Objects, container app, R2 bucket and Vectorize index. The container image is pinned
+// by digest (built from ./container/Dockerfile), so `wrangler deploy` needs no Docker. Rebuilding the image needs a Docker host.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "opencode-workerd",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-20",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "fetch_redirect_error"
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "opencode.example.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "ROLE": "primary",
+    "PUBLIC_ORIGIN": "https://opencode.example.com",
+    "PRIMARY_ORIGIN": "https://opencode.example.com",
+    "TEST_ORIGIN": "https://opencode-test.example.com",
+    "BACKUP_ORIGIN": "https://opencode-backup.example.com",
+    "ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com",
+    "R2_ACCOUNT_ID": "0123456789abcdef0123456789abcdef",
+    "R2_BUCKET": "opencode-workerd-projects"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "OPENCODE",
+        "class_name": "OpenCodeDO"
+      },
+      {
+        "name": "PROJECT_SANDBOX",
+        "class_name": "ProjectSandbox"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "OpenCodeDO"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "ProjectSandbox"
+      ]
+    }
+  ],
+  "containers": [
+    {
+      "name": "opencode-workerd-projects",
+      "class_name": "ProjectSandbox",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "workspace": {
+          "image": "registry.cloudflare.com/0123456789abcdef0123456789abcdef/opencode-workerd-projectsandbox-workspace@sha256:261484e6d55f80f3e8e6d6926260629bb4791fe4b46d82a0b9b03c44891bc685"
+        }
+      }
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "vectorize": [
+    {
+      "binding": "MEMORY",
+      "index_name": "opencode-memory"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "DREAMS",
+      "bucket_name": "opencode-workerd-projects"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "0 8 * * *"
+    ]
+  },
+  "artifacts": [
+    {
+      "binding": "ARTIFACTS",
+      "namespace": "default"
+    }
+  ],
+  "version_metadata": {
+    "binding": "CF_VERSION"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "env": {
+    "test": {
+      "name": "opencode-workerd-test",
+      "routes": [
+        {
+          "pattern": "opencode-test.example.com",
+          "custom_domain": true
+        }
+      ],
+      "workers_dev": false,
+      "preview_urls": false,
+      "vars": {
+        "ROLE": "test",
+        "PUBLIC_ORIGIN": "https://opencode-test.example.com",
+        "PRIMARY_ORIGIN": "https://opencode.example.com",
+        "TEST_ORIGIN": "https://opencode-test.example.com",
+        "BACKUP_ORIGIN": "https://opencode-backup.example.com",
+        "ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com",
+        "R2_ACCOUNT_ID": "0123456789abcdef0123456789abcdef",
+        "R2_BUCKET": "opencode-workerd-test-projects"
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "OPENCODE",
+            "class_name": "OpenCodeDO"
+          },
+          {
+            "name": "PROJECT_SANDBOX",
+            "class_name": "ProjectSandbox"
+          }
+        ]
+      },
+      "containers": [
+        {
+          "name": "opencode-workerd-test-projects",
+          "class_name": "ProjectSandbox",
+          "scheduling_policy": "durable_object",
+          "images": {
+            "workspace": {
+              "image": "registry.cloudflare.com/0123456789abcdef0123456789abcdef/opencode-workerd-projectsandbox-workspace@sha256:261484e6d55f80f3e8e6d6926260629bb4791fe4b46d82a0b9b03c44891bc685"
+            }
+          }
+        }
+      ],
+      "ai": {
+        "binding": "AI"
+      },
+      "vectorize": [
+        {
+          "binding": "MEMORY",
+          "index_name": "opencode-memory-test"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "DREAMS",
+          "bucket_name": "opencode-workerd-test-projects"
+        }
+      ],
+      "artifacts": [
+        {
+          "binding": "ARTIFACTS",
+          "namespace": "default"
+        }
+      ],
+      "version_metadata": {
+        "binding": "CF_VERSION"
+      },
+      "triggers": {
+        "crons": []
+      },
+      "observability": {
+        "enabled": true
+      }
+    },
+    "backup": {
+      "name": "opencode-workerd-backup",
+      "routes": [
+        {
+          "pattern": "opencode-backup.example.com",
+          "custom_domain": true
+        }
+      ],
+      "workers_dev": false,
+      "preview_urls": false,
+      "vars": {
+        "ROLE": "backup",
+        "PUBLIC_ORIGIN": "https://opencode-backup.example.com",
+        "PRIMARY_ORIGIN": "https://opencode.example.com",
+        "TEST_ORIGIN": "https://opencode-test.example.com",
+        "BACKUP_ORIGIN": "https://opencode-backup.example.com",
+        "ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com",
+        "R2_ACCOUNT_ID": "0123456789abcdef0123456789abcdef",
+        "R2_BUCKET": "opencode-workerd-backup-projects"
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "OPENCODE",
+            "class_name": "OpenCodeDO"
+          },
+          {
+            "name": "PROJECT_SANDBOX",
+            "class_name": "ProjectSandbox"
+          }
+        ]
+      },
+      "containers": [
+        {
+          "name": "opencode-workerd-backup-projects",
+          "class_name": "ProjectSandbox",
+          "scheduling_policy": "durable_object",
+          "images": {
+            "workspace": {
+              "image": "registry.cloudflare.com/0123456789abcdef0123456789abcdef/opencode-workerd-projectsandbox-workspace@sha256:261484e6d55f80f3e8e6d6926260629bb4791fe4b46d82a0b9b03c44891bc685"
+            }
+          }
+        }
+      ],
+      "ai": {
+        "binding": "AI"
+      },
+      "vectorize": [
+        {
+          "binding": "MEMORY",
+          "index_name": "opencode-memory-backup"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "DREAMS",
+          "bucket_name": "opencode-workerd-backup-projects"
+        }
+      ],
+      "artifacts": [
+        {
+          "binding": "ARTIFACTS",
+          "namespace": "default"
+        }
+      ],
+      "version_metadata": {
+        "binding": "CF_VERSION"
+      },
+      "triggers": {
+        "crons": [
+          "* * * * *"
+        ]
+      },
+      "observability": {
+        "enabled": true
+      }
+    }
+  }
+}

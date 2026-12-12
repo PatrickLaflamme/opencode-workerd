@@ -1,0 +1,30 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+out/
+coverage/
+
+# Wrangler local state and dev secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Secrets and env files
+*.env
+.env
+.env.*
+secrets/
+
+# Logs and local test output
+*.log
+test-output/
+test-results/
+tmp/
+*.tmp
+
+# Ad-hoc opencode scratch dirs (if copied in)
+oc-*/
+dist-artifact/
+dist-artifact.log
+dist-backup/

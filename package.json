@@ -1,0 +1,36 @@
+{
+  "name": "cm31",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "vitest run",
+    "test:changed": "node scripts/test-changed.mjs",
+    "typecheck": "bash scripts/typecheck.sh",
+    "build:artifact": "bash scripts/artifact.sh build",
+    "deploy:backup": "bash scripts/artifact.sh deploy-backup"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@cloudflare/sandbox": "^1.0.3",
+    "@opencode/plugin": "^2.5.1",
+    "@opencode/sdk": "^2.5.1",
+    "jose": "^6.3.1",
+    "opencode-mobile-notifications": "0.1.2"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261208.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
+  },
+  "overrides": {
+    "opencode-mobile-notifications": {
+      "@opencode/plugin": "$@opencode/plugin",
+      "effect": "4.1.0"
+    }
+  }
+}

@@ -1,0 +1,400 @@
+import { Plugin } from "@opencode/plugin"
+
+// Tools for Cloudflare Artifacts (Git-compatible repos), backed by the Worker's `ARTIFACTS` binding (no API token).
+// The binding exposes: create/get/list/import/delete on the namespace and info/createToken/listTokens/revokeToken/
+// fork/log/readCommit/readTree/readBlob/readFile on a repo. It has no repo "update" and no file-write call (files
+// are written by `git push`), so there are no artifacts_update or file-write tools.
+
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const HASH_RE = /^[0-9a-f]{40}$/
+const DEFAULT_READ_BYTES = 65_536
+const MAX_READ_BYTES = 1_048_576
+
+type Args = Record<string, unknown>
+type Param = Record<string, unknown>
+
+const str = (description: string, extra: Param = {}): Param => ({ type: "string", description, ...extra })
+const int = (description: string, extra: Param = {}): Param => ({ type: "integer", description, ...extra })
+const bool = (description: string): Param => ({ type: "boolean", description })
+const nameParam = (what: string): Param => str(what, { pattern: NAME_RE.source })
+const object = (properties: Record<string, Param>, required: string[] = []): Param => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+})
+
+function fail(message: string): never {
+  throw new Error(message)
+}
+
+function reqName(args: Args, key: string): string {
+  const value = args[key]
+  if (typeof value !== "string" || !NAME_RE.test(value))
+    fail(`${key} must be a repo name: start with a letter or digit, then letters, digits, ".", "_" or "-".`)
+  return value
+}
+
+function optString(args: Args, key: string, max = 4096): string | undefined {
+  const value = args[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== "string" || value.length === 0 || value.length > max) fail(`${key} must be a non-empty string of at most ${max} characters.`)
+  return value
+}
+
+function reqString(args: Args, key: string, max = 4096): string {
+  return optString(args, key, max) ?? fail(`${key} is required.`)
+}
+
+function optBool(args: Args, key: string): boolean | undefined {
+  const value = args[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== "boolean") fail(`${key} must be true or false.`)
+  return value
+}
+
+function optInt(args: Args, key: string, min: number, max: number): number | undefined {
+  const value = args[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max)
+    fail(`${key} must be an integer from ${min} to ${max}.`)
+  return value
+}
+
+function reqHash(args: Args, key: string): string {
+  const value = args[key]
+  if (typeof value !== "string" || !HASH_RE.test(value)) fail(`${key} must be a lowercase 40-character Git SHA-1.`)
+  return value
+}
+
+function requireObject(input: unknown): Args {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) fail("Arguments must be an object.")
+  return input as Args
+}
+
+function reject(args: Args, allowed: string[]) {
+  const extra = Object.keys(args).filter((key) => !allowed.includes(key))
+  if (extra.length) fail(`Unknown argument(s): ${extra.join(", ")}.`)
+}
+
+function describeError(error: unknown): Error {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code
+    return new Error(typeof code === "string" ? `${code}: ${error.message}` : error.message)
+  }
+  return new Error(String(error))
+}
+
+function json(value: unknown) {
+  return { content: JSON.stringify(value, null, 2) }
+}
+
+async function withRepo<T>(artifacts: Artifacts, name: string, use: (repo: ArtifactsRepo) => Promise<T>): Promise<T> {
+  const repo = await artifacts.get(name)
+  try {
+    return await use(repo)
+  } finally {
+    repo[Symbol.dispose]?.()
+  }
+}
+
+// Tokens and secrets never appear in a tool result unless the caller asks for them explicitly.
+const publicRepo = (r: ArtifactsCreateRepoResult, includeToken: boolean) => ({
+  id: r.id,
+  name: r.name,
+  description: r.description,
+  defaultBranch: r.defaultBranch,
+  remote: r.remote,
+  ...(includeToken ? { token: r.token } : { tokenOmitted: "Pass include_token=true to receive the initial write token, or use artifacts_token_create." }),
+})
+
+export function artifactsPlugin(artifacts: Artifacts) {
+  return Plugin.define({
+    id: "cloudflare-artifacts",
+    async setup(ctx) {
+      type Context = { sessionID: never; agent: never; messageID: string; id: string }
+      const approve = (context: Context, action: string, resources: string[], metadata: Args) =>
+        ctx.permission.assert({
+          sessionID: context.sessionID,
+          agent: context.agent,
+          action,
+          resources,
+          metadata,
+          source: { type: "tool", messageID: context.messageID, id: context.id },
+        })
+
+      type Def = {
+        name: string
+        description: string
+        input: Param
+        allowed: string[]
+        // Mutating or credential-minting tools ask the user first.
+        ask?: (args: Args) => { resources: string[]; metadata: Args }
+        run: (args: Args) => Promise<unknown>
+      }
+
+      const defs: Def[] = [
+        {
+          name: "artifacts_list",
+          description: "List Cloudflare Artifacts repos in the namespace (name, status, default branch, timestamps). Paginated; pass the returned cursor for the next page.",
+          input: object({ limit: int("Maximum repos to return (1-200)", { minimum: 1, maximum: 200 }), cursor: str("Cursor from a previous page") }),
+          allowed: ["limit", "cursor"],
+          run: async (a) => {
+            const page = await artifacts.list({ limit: optInt(a, "limit", 1, 200) ?? 50, cursor: optString(a, "cursor") as never })
+            return { total: page.total, repos: page.repos, nextCursor: page.cursor ?? null }
+          },
+        },
+        {
+          name: "artifacts_get",
+          description: "Get one Artifacts repo's metadata: id, description, default branch, remote URL, read-only flag, created/updated/last-push times and fork source.",
+          input: object({ name: nameParam("Repo name") }, ["name"]),
+          allowed: ["name"],
+          run: async (a) => withRepo(artifacts, reqName(a, "name"), (repo) => repo.info()),
+        },
+        {
+          name: "artifacts_create",
+          description:
+            "Create a new empty Artifacts repo. Returns its metadata and remote URL. The initial write token is hidden unless include_token is true.",
+          input: object(
+            {
+              name: nameParam("New repo name"),
+              description: str("Repo description", { maxLength: 1024 }),
+              read_only: bool("Create the repo read-only"),
+              default_branch: str("Default branch name (for example main)"),
+              include_token: bool("Also return the initial write token (a secret; it will appear in the session)"),
+            },
+            ["name"],
+          ),
+          allowed: ["name", "description", "read_only", "default_branch", "include_token"],
+          ask: (a) => ({ resources: [reqName(a, "name")], metadata: a }),
+          run: async (a) => {
+            const created = await artifacts.create(reqName(a, "name"), {
+              description: optString(a, "description", 1024),
+              readOnly: optBool(a, "read_only"),
+              setDefaultBranch: optString(a, "default_branch", 255),
+            })
+            return publicRepo(created, optBool(a, "include_token") === true)
+          },
+        },
+        {
+          name: "artifacts_import",
+          description: "Import a public HTTPS Git remote (for example a GitHub repo) into a new Artifacts repo.",
+          input: object(
+            {
+              url: str("HTTPS URL of the public source repository"),
+              name: nameParam("Name for the new Artifacts repo"),
+              branch: str("Branch to import (default: the remote's default branch)"),
+              depth: int("Shallow clone depth", { minimum: 1 }),
+              description: str("Repo description", { maxLength: 1024 }),
+              read_only: bool("Make the imported repo read-only"),
+              include_token: bool("Also return the initial write token (a secret)"),
+            },
+            ["url", "name"],
+          ),
+          allowed: ["url", "name", "branch", "depth", "description", "read_only", "include_token"],
+          ask: (a) => ({ resources: [reqName(a, "name"), reqString(a, "url")], metadata: a }),
+          run: async (a) => {
+            const url = reqString(a, "url")
+            let parsed: URL
+            try {
+              parsed = new URL(url)
+            } catch {
+              fail("url must be a valid URL.")
+            }
+            if (parsed.protocol !== "https:") fail("url must use https.")
+            if (parsed.username || parsed.password) fail("url must not contain credentials.")
+            const imported = await artifacts.import({
+              source: { url, branch: optString(a, "branch", 255), depth: optInt(a, "depth", 1, 1_000_000) },
+              target: { name: reqName(a, "name"), opts: { description: optString(a, "description", 1024), readOnly: optBool(a, "read_only") } },
+            })
+            return publicRepo(imported, optBool(a, "include_token") === true)
+          },
+        },
+        {
+          name: "artifacts_fork",
+          description: "Fork an existing Artifacts repo into a new repo.",
+          input: object(
+            {
+              source: nameParam("Name of the repo to fork"),
+              name: nameParam("Name for the fork"),
+              description: str("Fork description", { maxLength: 1024 }),
+              read_only: bool("Make the fork read-only"),
+              default_branch_only: bool("Copy only the default branch (default true)"),
+              include_token: bool("Also return the initial write token (a secret)"),
+            },
+            ["source", "name"],
+          ),
+          allowed: ["source", "name", "description", "read_only", "default_branch_only", "include_token"],
+          ask: (a) => ({ resources: [reqName(a, "source"), reqName(a, "name")], metadata: a }),
+          run: async (a) =>
+            withRepo(artifacts, reqName(a, "source"), async (repo) =>
+              publicRepo(
+                await repo.fork(reqName(a, "name"), {
+                  description: optString(a, "description", 1024),
+                  readOnly: optBool(a, "read_only"),
+                  defaultBranchOnly: optBool(a, "default_branch_only"),
+                }),
+                optBool(a, "include_token") === true,
+              ),
+            ),
+        },
+        {
+          name: "artifacts_delete",
+          description: "Permanently delete an Artifacts repo and all of its contents. Cannot be undone.",
+          input: object({ name: nameParam("Repo to delete") }, ["name"]),
+          allowed: ["name"],
+          ask: (a) => ({ resources: [reqName(a, "name")], metadata: a }),
+          run: async (a) => {
+            const name = reqName(a, "name")
+            return { name, deleted: await artifacts.delete(name) }
+          },
+        },
+        {
+          name: "artifacts_log",
+          description: "List commits of an Artifacts repo along the first-parent chain, newest first. Returns an empty list if the ref does not resolve (for example an empty repo).",
+          input: object(
+            {
+              name: nameParam("Repo name"),
+              ref: str("Branch, tag or commit (default HEAD)"),
+              limit: int("Maximum commits (1-1000, default 50)", { minimum: 1, maximum: 1000 }),
+              offset: int("Commits to skip", { minimum: 0 }),
+            },
+            ["name"],
+          ),
+          allowed: ["name", "ref", "limit", "offset"],
+          run: async (a) =>
+            withRepo(artifacts, reqName(a, "name"), (repo) =>
+              repo.log({ ref: optString(a, "ref", 255), limit: optInt(a, "limit", 1, 1000), offset: optInt(a, "offset", 0, 1_000_000) }),
+            ),
+        },
+        {
+          name: "artifacts_list_files",
+          description: "List the files and folders in a directory of an Artifacts repo at a ref (the repo root when path is omitted).",
+          input: object(
+            { name: nameParam("Repo name"), ref: str("Branch, tag or commit (default HEAD)"), path: str("Directory path relative to the repo root; omit for the root") },
+            ["name"],
+          ),
+          allowed: ["name", "ref", "path"],
+          run: async (a) =>
+            withRepo(artifacts, reqName(a, "name"), async (repo) => {
+              const ref = optString(a, "ref", 255) ?? "HEAD"
+              const segments = (optString(a, "path") ?? "").split("/").filter(Boolean)
+              if (segments.some((s) => s === "." || s === "..")) fail('path must not contain "." or ".." segments.')
+              const [head] = await repo.log({ ref, limit: 1 })
+              if (!head) return { ref, commit: null, entries: [], note: "Ref does not resolve (empty repo or unknown ref)." }
+              let hash = head.treeHash
+              for (const segment of segments) {
+                const entries = await repo.readTree(hash)
+                const next = entries?.find((entry) => entry.name === segment && entry.type === "tree")
+                if (!next) fail(`Directory not found: ${segments.join("/")}`)
+                hash = next.hash
+              }
+              const entries = await repo.readTree(hash)
+              if (!entries) fail("Tree not found.")
+              return { ref, commit: head.hash, path: segments.join("/"), entries }
+            }),
+        },
+        {
+          name: "artifacts_read_file",
+          description: "Read a file from an Artifacts repo at a ref. Text is returned (truncated at max_bytes); binary files return only their type and size.",
+          input: object(
+            {
+              name: nameParam("Repo name"),
+              ref: str("Branch, tag or commit ID"),
+              path: str("File path relative to the repo root"),
+              max_bytes: int(`Maximum bytes of text to return (default ${DEFAULT_READ_BYTES}, max ${MAX_READ_BYTES})`, { minimum: 1, maximum: MAX_READ_BYTES }),
+            },
+            ["name", "ref", "path"],
+          ),
+          allowed: ["name", "ref", "path", "max_bytes"],
+          run: async (a) =>
+            withRepo(artifacts, reqName(a, "name"), async (repo) => {
+              const ref = reqString(a, "ref", 255)
+              const path = reqString(a, "path")
+              const max = optInt(a, "max_bytes", 1, MAX_READ_BYTES) ?? DEFAULT_READ_BYTES
+              const file = await repo.readFile({ ref, path })
+              if (file === null) fail(`No file at ${ref}:${path}.`)
+              const type = file.type || "application/octet-stream"
+              const textual = /^text\/|json|xml|javascript|yaml|toml|svg/.test(type)
+              if (!textual) return { path, ref, contentType: type, size: file.size, text: null, note: "Binary file; contents not returned." }
+              const bytes = new Uint8Array(await file.slice(0, max).arrayBuffer())
+              return { path, ref, contentType: type, size: file.size, truncated: file.size > max, text: new TextDecoder().decode(bytes) }
+            }),
+        },
+        {
+          name: "artifacts_token_list",
+          description: "List a repo's Git access tokens (id, scope, state, created and expiry times; never the secret).",
+          input: object({ name: nameParam("Repo name") }, ["name"]),
+          allowed: ["name"],
+          run: async (a) => withRepo(artifacts, reqName(a, "name"), (repo) => repo.listTokens()),
+        },
+        {
+          name: "artifacts_token_create",
+          description:
+            "Mint a repo-scoped Git token for cloning (read) or pushing (write). Returns a secret that will appear in this session; keep ttl short.",
+          input: object(
+            {
+              name: nameParam("Repo name"),
+              scope: { type: "string", enum: ["read", "write"], description: "read for clone/fetch, write for push (default read)" },
+              ttl: int("Lifetime in seconds (60 to 31536000, default 3600)", { minimum: 60, maximum: 31_536_000 }),
+            },
+            ["name"],
+          ),
+          allowed: ["name", "scope", "ttl"],
+          ask: (a) => ({ resources: [reqName(a, "name")], metadata: a }),
+          run: async (a) => {
+            const scope = a.scope ?? "read"
+            if (scope !== "read" && scope !== "write") fail('scope must be "read" or "write".')
+            return withRepo(artifacts, reqName(a, "name"), (repo) => repo.createToken(scope, optInt(a, "ttl", 60, 31_536_000) ?? 3600))
+          },
+        },
+        {
+          name: "artifacts_token_revoke",
+          description: "Revoke a repo's Git token by token id (from artifacts_token_list) or by the token value.",
+          input: object({ name: nameParam("Repo name"), token_or_id: str("Token id or token value") }, ["name", "token_or_id"]),
+          allowed: ["name", "token_or_id"],
+          ask: (a) => ({ resources: [reqName(a, "name")], metadata: { name: a.name } }),
+          run: async (a) => {
+            const name = reqName(a, "name")
+            return { name, revoked: await withRepo(artifacts, name, (repo) => repo.revokeToken(reqString(a, "token_or_id", 512))) }
+          },
+        },
+      ]
+
+      await ctx.tool.transform((tools) => {
+        for (const def of defs) {
+          tools.add({
+            name: def.name,
+            description: def.description,
+            input: def.input as never,
+            options: { codemode: false },
+            execute: async (input, context) => {
+              let args: Args
+              try {
+                args = requireObject(input)
+                reject(args, def.allowed)
+              } catch (error) {
+                throw describeError(error)
+              }
+              if (def.ask) {
+                let ask: { resources: string[]; metadata: Args }
+                try {
+                  ask = def.ask(args)
+                } catch (error) {
+                  throw describeError(error)
+                }
+                // Not wrapped: a rejection must reach the runtime unchanged so it can end the step.
+                await approve(context as never, def.name, ask.resources, ask.metadata)
+              }
+              try {
+                return json(await def.run(args))
+              } catch (error) {
+                throw describeError(error)
+              }
+            },
+          })
+        }
+      })
+    },
+  })
+}
