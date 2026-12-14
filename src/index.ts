@@ -171,7 +171,7 @@ export class OpenCodeDO extends DurableObject<Env> {
         // Proactive memory (plugin id proactive-memory). Self-managed MCP servers (plugin id self-mcp). codemode-all-tools must stay last.
         plugins: [
           notify.default,
-          artifacts.artifactsPlugin(env.ARTIFACTS),
+          artifacts.artifactsPlugin(env.ARTIFACTS, env.AI),
           memory.memoryPlugin(env, ctx),
           selfMcp.mcpPlugin(this.mcpStore, {
             redirectUri: `${publicOrigin(env)}/mcp/oauth/callback`,
