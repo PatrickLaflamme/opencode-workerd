@@ -1,11 +1,13 @@
 import { Plugin } from "@opencode/plugin"
 import { judgeClef } from "./judgement"
+import { runClairic } from "./clairic"
 
 // Tools for Cloudflare Artifacts (Git-compatible repos), backed by the Worker's `ARTIFACTS` binding (no API token).
 // The binding exposes: create/get/list/import/delete on the namespace and info/createToken/listTokens/revokeToken/
 // fork/log/readCommit/readTree/readBlob/readFile on a repo. It has no repo "update" and no file-write call (files
 // are written by `git push`), so there are no artifacts_update or file-write tools.
-// The same plugin also exposes `judgement`, which asks Clef through the Worker's `AI` binding (also no token).
+// The same plugin also exposes `judgement` and `clairic`, which ask Clef and Clairic through the Worker's `AI`
+// binding (also no token).
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const HASH_RE = /^[0-9a-f]{40}$/
@@ -56,6 +58,52 @@ function optStrings(args: Args, key: string, min: number, max: number): string[]
   if (!value.every((item) => typeof item === "string" && item.length > 0))
     fail(`${key} must contain only non-empty strings.`)
   return value
+}
+
+const CLAIRIC_FIELD_TYPES = [
+  "text",
+  "number",
+  "compute",
+  "date",
+  "time",
+  "datetime",
+  "duration",
+  "boolean",
+  "enum",
+  "object",
+  "list",
+  "estimate",
+  "forecast",
+] as const
+
+function reqFields(args: Args): Record<string, unknown> {
+  const value = args.fields
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    fail("fields must be an object mapping a field name to a typed field spec.")
+  const entries = Object.entries(value)
+  if (entries.length === 0) fail("fields must contain at least one field.")
+  for (const [name, spec] of entries) {
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(name)) fail(`fields.${name} is not a valid field name.`)
+    if (typeof spec !== "object" || spec === null || Array.isArray(spec)) fail(`fields.${name} must be an object.`)
+    const type = (spec as { type?: unknown }).type
+    if (typeof type !== "string" || !(CLAIRIC_FIELD_TYPES as readonly string[]).includes(type))
+      fail(`fields.${name}.type must be one of: ${CLAIRIC_FIELD_TYPES.join(", ")}.`)
+  }
+  return value as Record<string, unknown>
+}
+
+function optArray(args: Args, key: string, max: number): unknown[] | undefined {
+  const value = args[key]
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length > max) fail(`${key} must be an array of at most ${max} items.`)
+  return value
+}
+
+function optObject(args: Args, key: string): Record<string, unknown> | undefined {
+  const value = args[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== "object" || Array.isArray(value)) fail(`${key} must be an object.`)
+  return value as Record<string, unknown>
 }
 
 function optBool(args: Args, key: string): boolean | undefined {
@@ -397,6 +445,83 @@ export function artifactsPlugin(artifacts: Artifacts, ai: Ai) {
               context: optString(a, "context", 24000),
               options: optStrings(a, "options", 2, 32),
               model: optString(a, "model", 32),
+            }),
+        },
+        {
+          name: "clairic",
+          description:
+            "Extract, compute, estimate, or forecast typed values from text, images, or PDFs with Cloudflare's Clairic model. Provide a `state` and a `fields` map of typed specs; returns one answer per field. `value` is null when the input does not determine it; inspect `confidence`, `p_null`, `valid`, and `complete`. Estimates carry `median`, `p10`, and `p90`; forecasts carry `steps`.",
+          input: object(
+            {
+              state: str("Text to read and predict from. Required unless images or documents are supplied.", { maxLength: 200000 }),
+              fields: {
+                type: "object",
+                minProperties: 1,
+                description:
+                  "Map of field name to a typed spec. Each spec needs `type`: text, number, compute, date, time, datetime, duration, boolean, enum, object, list, estimate, or forecast. Required shape: enum needs `enum`; list needs `items`; object needs `properties`; estimate and forecast need `min` and `max`. Optional: instructions, unit, decimals, integer, minLength, maxLength, pattern, minimum, maximum, nullable, knowledge, source_only, null_threshold, scale, step, horizon, interval.",
+                additionalProperties: { type: "object" },
+              },
+              images: {
+                type: "array",
+                maxItems: 32,
+                description: "PNG, JPEG, or WebP images, as data URLs or {content_type, base64, rotation?}.",
+                items: {
+                  anyOf: [
+                    { type: "string", pattern: "^[Dd][Aa][Tt][Aa]:" },
+                    {
+                      type: "object",
+                      properties: {
+                        content_type: { type: "string" },
+                        base64: { type: "string" },
+                        rotation: { type: "integer", enum: [0, 90, 180, 270] },
+                      },
+                      required: ["content_type", "base64"],
+                      additionalProperties: false,
+                    },
+                  ],
+                },
+              },
+              documents: {
+                type: "array",
+                maxItems: 32,
+                description: 'PDFs, as data:application/pdf URLs or {content_type: "application/pdf", base64}.',
+                items: {
+                  anyOf: [
+                    { type: "string", pattern: "^[Dd][Aa][Tt][Aa]:[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]/[Pp][Dd][Ff];[Bb][Aa][Ss][Ee]64," },
+                    {
+                      type: "object",
+                      properties: {
+                        content_type: { type: "string", enum: ["application/pdf"] },
+                        base64: { type: "string" },
+                      },
+                      required: ["content_type", "base64"],
+                      additionalProperties: false,
+                    },
+                  ],
+                },
+              },
+              reference_date: str("ISO date that anchors dates written without a year.", { maxLength: 64 }),
+              options: {
+                type: "object",
+                description: "include_quantiles adds 99 percentiles to estimates; return_state_text returns the text spans index into.",
+                additionalProperties: false,
+                properties: {
+                  include_quantiles: bool("Add 99 percentiles to estimates."),
+                  return_state_text: bool("Return the text that spans index into."),
+                },
+              },
+            },
+            ["fields"],
+          ),
+          allowed: ["state", "fields", "images", "documents", "reference_date", "options"],
+          run: async (a) =>
+            runClairic(ai, {
+              state: optString(a, "state", 200000),
+              fields: reqFields(a),
+              images: optArray(a, "images", 32),
+              documents: optArray(a, "documents", 32),
+              reference_date: optString(a, "reference_date", 64),
+              options: optObject(a, "options"),
             }),
         },
       ]
