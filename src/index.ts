@@ -161,7 +161,7 @@ export class OpenCodeDO extends DurableObject<Env> {
     this.mcpStore = new McpStore(ctx.storage.sql, env.MCP_SECRETS_KEY)
     this.opencode = ctx.blockConcurrencyWhile(() =>
       // Lazy import keeps the heavy SDK module graph out of Worker global-scope startup (1s limit).
-      Promise.all([import("./opencode-host"), import("opencode-mobile-notifications"), import("./artifacts-plugin"), import("./memory-plugin"), import("./mcp-plugin"), import("./codemode-plugin"), import("./release-plugin"), import("./topic-gate-plugin"), this.mcpStore.load((m) => this.log(m))]).then(([{ OpenCodeWorkerd }, notify, artifacts, memory, selfMcp, codemode, release, topicGate]) => OpenCodeWorkerd.create({
+      Promise.all([import("./opencode-host"), import("opencode-mobile-notifications"), import("./artifacts-plugin"), import("./memory-plugin"), import("./mcp-plugin"), import("./codemode-plugin"), import("./release-plugin"), import("./topic-gate-plugin"), import("./composio-skill-plugin"), this.mcpStore.load((m) => this.log(m))]).then(([{ OpenCodeWorkerd }, notify, artifacts, memory, selfMcp, codemode, release, topicGate, composioSkill]) => OpenCodeWorkerd.create({
         storage: this.wake.storage,
         state: ctx,
         automations: { changed: (why: string) => void this.rearm(why) },
@@ -183,6 +183,8 @@ export class OpenCodeDO extends DurableObject<Env> {
           // Topic gate (plugin id acme.topic-gate): scores prompts with clef-flash through the AI binding.
           // Supervised in test: it records and nudges, but autoSplit is off so no prompt ever moves.
           topicGate.topicGatePlugin({ binding: env.AI, autoSplit: false }),
+          // Routing skill, embedded like the stock ones (project .opencode/skills is not read under workerd).
+          composioSkill.composioSkillPlugin,
           codemode.codemodeAllToolsPlugin,
         ],
         config: {
