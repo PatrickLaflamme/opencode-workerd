@@ -1,9 +1,11 @@
 import { Plugin } from "@opencode/plugin"
+import { judgeClef } from "./judgement"
 
 // Tools for Cloudflare Artifacts (Git-compatible repos), backed by the Worker's `ARTIFACTS` binding (no API token).
 // The binding exposes: create/get/list/import/delete on the namespace and info/createToken/listTokens/revokeToken/
 // fork/log/readCommit/readTree/readBlob/readFile on a repo. It has no repo "update" and no file-write call (files
 // are written by `git push`), so there are no artifacts_update or file-write tools.
+// The same plugin also exposes `judgement`, which asks Clef through the Worker's `AI` binding (also no token).
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const HASH_RE = /^[0-9a-f]{40}$/
@@ -44,6 +46,16 @@ function optString(args: Args, key: string, max = 4096): string | undefined {
 
 function reqString(args: Args, key: string, max = 4096): string {
   return optString(args, key, max) ?? fail(`${key} is required.`)
+}
+
+function optStrings(args: Args, key: string, min: number, max: number): string[] | undefined {
+  const value = args[key]
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value) || value.length < min || value.length > max)
+    fail(`${key} must be an array of ${min} to ${max} strings.`)
+  if (!value.every((item) => typeof item === "string" && item.length > 0))
+    fail(`${key} must contain only non-empty strings.`)
+  return value
 }
 
 function optBool(args: Args, key: string): boolean | undefined {
@@ -108,7 +120,7 @@ const publicRepo = (r: ArtifactsCreateRepoResult, includeToken: boolean) => ({
   ...(includeToken ? { token: r.token } : { tokenOmitted: "Pass include_token=true to receive the initial write token, or use artifacts_token_create." }),
 })
 
-export function artifactsPlugin(artifacts: Artifacts) {
+export function artifactsPlugin(artifacts: Artifacts, ai: Ai) {
   return Plugin.define({
     id: "cloudflare-artifacts",
     async setup(ctx) {
@@ -358,6 +370,34 @@ export function artifactsPlugin(artifacts: Artifacts) {
             const name = reqName(a, "name")
             return { name, revoked: await withRepo(artifacts, name, (repo) => repo.revokeToken(reqString(a, "token_or_id", 512))) }
           },
+        },
+        {
+          name: "judgement",
+          description:
+            "Ask Clef, Cloudflare's decision model on Workers AI, for a calibrated judgement. With options it returns the chosen option and confidence; without options it returns the probability that the answer is yes. Read-only; it never touches a repo.",
+          input: object(
+            {
+              question: str("The single question Clef should answer", { maxLength: 4000 }),
+              context: str("Facts, state, or text to weigh", { maxLength: 24000 }),
+              options: {
+                type: "array",
+                items: { type: "string", minLength: 1 },
+                minItems: 2,
+                maxItems: 32,
+                description: "Candidate answers. When set, Clef must choose one and returns confidence.",
+              },
+              model: { type: "string", enum: ["clef-flash", "clef"], description: "clef-flash (9B, default) is faster; clef (27B) is slower and stronger." },
+            },
+            ["question"],
+          ),
+          allowed: ["question", "context", "options", "model"],
+          run: async (a) =>
+            judgeClef(ai, {
+              question: reqString(a, "question", 4000),
+              context: optString(a, "context", 24000),
+              options: optStrings(a, "options", 2, 32),
+              model: optString(a, "model", 32),
+            }),
         },
       ]
 
